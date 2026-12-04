@@ -1,6 +1,5 @@
 "use strict";
-/* Tank Arena - authoritative game server: standalone Node.js version */
-
+/* Tank Arena - authoritative game server: standalone Node.js version (one room per 5-char code) */
 /* ============ SHARED (identical in worker.js and index.html): constants, seeded arena, tank physics ============ */
 const T=80,N=30,WORLD=T*N,TAU=Math.PI*2,STEP=1/60,TICK=0.05;
 const clamp=(v,a,b)=>v<a?a:v>b?b:v,rnd=(a,b)=>a+Math.random()*(b-a);
@@ -12,6 +11,7 @@ const TEAMCOL=['#29f0ff','#ff2e88'],TEAMNAME=['CYAN','MAGENTA'];
 const FFACOL=['#29f0ff','#ff2e88','#9dff3a','#ffb020','#b06bff','#ff6a3d','#3a8bff','#ffe94a'];
 const BOTNAMES=['VIPER','NOVA','GHOST','RAZOR','HELIX','ONYX','KRAKEN','BLAZE'];
 const TANK_R=29,MAXF=235,MAXB=150,TURN=3.2,TURRET_SPD=11,BSPD=1150,RELOAD=.4,MAXHP=6,BDMG=2,RESPAWN=3,MATCH_T=600;
+const TIMES=[120,180,300,600];   // match length choices in seconds (host picks; default index 1)
 const MODES=[{k:'1v1',n:2,teams:2},{k:'2v2',n:4,teams:2},{k:'4v4',n:8,teams:2},{k:'FFA',n:8,teams:0}];
 // index 0-4 are perks, 5-8 are carried traps. d = effect seconds.
 const ITEMS=[
@@ -116,7 +116,7 @@ function Engine(io){
   const A=Arena(),grid=A.grid,chp=A.chp,R=Math.round;
   const solidAt=A.solidAt,collideTank=A.collideTank,moveTank=A.moveTank;
   const tanks=[],bullets=[],items=[],traps=[],broken=[],ev=[],crD=[],lastRow=[];
-  const ROOM={mode:1,slots:[],owner:''};
+  const ROOM={mode:1,slots:[],owner:'',ti:1};
   const G={ph:0,cd:0,tl:MATCH_T,itemT:0,seed:1,mid:0};
   const clients=new Map();
   let nextId=1,nextBid=1,stepN=0,tickN=0,acc=0,lastMs=0,rayG=0;
@@ -292,7 +292,7 @@ function Engine(io){
         if(g===1)emit('wl',b.x,b.y,a,b.id);else hitCrate(k,cx,cy,b.x,b.y,a,b.id);
         return}
       if(b.pz>0)b.pz-=sd;else for(let q=0;q<PORT.length;q++){const tr=PORT[q];if(Math.hypot(b.x-tr.x,b.y-tr.y)>26)continue;
-        const p=trapById(tr.pair);if(!p)continue;b.x=p.x+b.dx*30;b.y=p.dy?p.y+b.dy*30:p.y+b.dy*30;b.pz=90;emit('pb',b.x,b.y,Math.atan2(b.dy,b.dx),-1,b.id);break}   /* wormhole */
+        const p=trapById(tr.pair);if(!p)continue;b.x=p.x+b.dx*30;b.y=p.y+b.dy*30;b.pz=90;emit('pb',b.x,b.y,Math.atan2(b.dy,b.dx),-1,b.id);break}   /* wormhole */
       if(traps.length&&trapShot(b))return;
       for(const t of tanks){
         if(!t.alive||t===b.owner||t.team===b.owner.team)continue;
@@ -377,7 +377,7 @@ function Engine(io){
     A.genMap(seed);G.seed=seed;G.mid++;tanks.length=0;bullets.length=0;items.length=0;traps.length=0;broken.length=0;
     ROOM.slots.forEach((s,i)=>{s.rm=0;const t=makeTank(i,s.name,teamOf(i),!!s.bot,s.id);if(s.bot)t.brain=newBrain();tanks.push(t)});
     tanks.forEach(t=>respawn(t,true));
-    G.ph=1;G.cd=3.5;G.tl=MATCH_T;G.itemT=1;for(let i=0;i<8;i++)spawnItem();
+    G.ph=1;G.cd=3.5;G.tl=TIMES[ROOM.ti]||MATCH_T;G.itemT=1;for(let i=0;i<8;i++)spawnItem();
     startDirty=phDirty=lobbyDirty=true;
   }
   function toLobby(){
@@ -471,7 +471,7 @@ function Engine(io){
     const rq=[],rr=[];
     ROOM.slots.forEach((s,i)=>{if(s.bot||s.left)return;if(s.rm===1)rq.push(i);else if(s.rm===2)rr.push(i)});
     return 'L|'+ROOM.mode+'|'+ROOM.owner+'|'+rq.join('.')+'|'+rr.join('.')+'|'+
-      ROOM.slots.map(s=>s.name+','+(s.team|0)+','+(s.bot?1:0)+','+(s.id||'')+','+(s.left?1:0)).join(';');
+      ROOM.slots.map(s=>s.name+','+(s.team|0)+','+(s.bot?1:0)+','+(s.id||'')+','+(s.left?1:0)).join(';')+'|'+ROOM.ti;
   }
   function flush(){
     const out=[];
@@ -504,7 +504,7 @@ function Engine(io){
 
   /* ---- public API ---- */
   function reset(){
-    ROOM.mode=1;ROOM.slots=[];ROOM.owner='';G.ph=0;G.tl=MATCH_T;G.cd=0;
+    ROOM.mode=1;ROOM.ti=1;ROOM.slots=[];ROOM.owner='';G.ph=0;G.tl=MATCH_T;G.cd=0;
     tanks.length=0;bullets.length=0;items.length=0;traps.length=0;broken.length=0;ev.length=0;crD.length=0;lastRow.length=0;
     acc=0;lastMs=0;lobbyDirty=phDirty=true;startDirty=false;lastS=lastI=lastX='';
   }
@@ -550,6 +550,7 @@ function Engine(io){
     else if(k==='s'){if(own&&G.ph===0){const why=canStart();if(why)say(cid,why);else startMatch()}}
     else if(k==='v')vote(cid,n);
     else if(k==='q')emote(cid,c,n);
+    else if(k==='d'){if(own&&G.ph===0&&n>=0&&n<TIMES.length&&n!==ROOM.ti){ROOM.ti=n;lobbyDirty=true}}
   }
   /* q|n quick comms: relayed only to the sender's own team (never in free for all) */
   function emote(cid,c,n){
