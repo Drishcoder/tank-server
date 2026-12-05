@@ -12,6 +12,9 @@ const FFACOL=['#29f0ff','#ff2e88','#9dff3a','#ffb020','#b06bff','#ff6a3d','#3a8b
 const BOTNAMES=['VIPER','NOVA','GHOST','RAZOR','HELIX','ONYX','KRAKEN','BLAZE'];
 const TANK_R=29,MAXF=235,MAXB=150,TURN=3.2,TURRET_SPD=11,BSPD=1150,RELOAD=.4,MAXHP=6,BDMG=2,RESPAWN=3,MATCH_T=600;
 const TIMES=[120,180,300,600];   // match length choices in seconds (host picks; default index 1)
+const GAMETYPES=['Classic','Neon Storm','Raid Boss','Core Wars'];
+const CORE_HP=10,BOSS_HP=18,FL_BOSS=2097152;
+const stormRadius=elapsed=>Math.max(260,1500-Math.floor(elapsed/30)*210);
 const MODES=[{k:'1v1',n:2,teams:2},{k:'2v2',n:4,teams:2},{k:'4v4',n:8,teams:2},{k:'FFA',n:8,teams:0}];
 // index 0-4 are perks, 5-8 are carried traps. d = effect seconds.
 const ITEMS=[
@@ -41,7 +44,7 @@ function Arena(){
   const grid=new Uint8Array(N*N),chp=new Uint8Array(N*N),crateOf=new Int16Array(N*N).fill(-1);
   const A={grid,chp,crateOf,mainCells:[],crateCells:[],dirty:true};
   A.setCell=(x,y,t)=>{if(x<=0||y<=0||x>=N-1||y>=N-1)return;grid[idx(x,y)]=t;chp[idx(x,y)]=t===2?3:0;A.dirty=true};
-  A.genMap=seed=>{
+  A.genMap=(seed,gm=0)=>{
     const R=mul(seed),setCell=A.setCell;grid.fill(0);chp.fill(0);
     for(let i=0;i<N;i++){grid[idx(i,0)]=1;grid[idx(i,N-1)]=1;grid[idx(0,i)]=1;grid[idx(N-1,i)]=1}
     for(let i=11;i<=18;i++){const g=(i===14||i===15)?2:1;setCell(i,11,g);setCell(i,18,g);setCell(11,i,g);setCell(18,i,g)}
@@ -58,6 +61,11 @@ function Arena(){
     let best=0;sizes.forEach((n,i)=>{if(n>sizes[best])best=i});
     const mc=[],cc=[];
     for(let i=0;i<N*N;i++){if(grid[i])continue;if(comp[i]===best)mc.push(i);else grid[i]=1}
+    if(gm>0){
+      // Deterministic objective lanes and a clear final storm arena on every device.
+      for(let y=1;y<N-1;y++)for(let x=1;x<N-1;x++)if((y>=14&&y<=15)||(x>=14&&x<=15)||(x>=11&&x<=18&&y>=11&&y<=18)||(gm===3&&((x>=3&&x<=5)||(x>=24&&x<=26))&&y>=13&&y<=16)){grid[idx(x,y)]=0;chp[idx(x,y)]=0}
+      mc.length=0;for(let i=0;i<N*N;i++)if(!grid[i])mc.push(i);
+    }
     for(let i=0;i<N*N;i++)if(grid[i]===2)cc.push(i);
     A.mainCells=mc;A.crateCells=cc;crateOf.fill(-1);for(let k=0;k<cc.length;k++)crateOf[cc[k]]=k;A.dirty=true;
   };
@@ -67,15 +75,16 @@ function Arena(){
   A.applyCrateStr=s=>{for(let k=0;k<A.crateCells.length&&k<s.length;k++)A.setCrate(k,+s[k]||0)};
   A.solidAt=(px,py)=>{const cx=Math.floor(px/T),cy=Math.floor(py/T);return inb(cx,cy)?grid[idx(cx,cy)]:1};
   A.collideTank=t=>{
+    const radius=t.radius||TANK_R;
     for(let it=0;it<2;it++){
       const cx=Math.floor(t.x/T),cy=Math.floor(t.y/T);
       for(let y=cy-1;y<=cy+1;y++)for(let x=cx-1;x<=cx+1;x++){
         if(!inb(x,y)||!grid[idx(x,y)])continue;
         const rx=x*T,ry=y*T,nx=clamp(t.x,rx,rx+T),ny=clamp(t.y,ry,ry+T),dx=t.x-nx,dy=t.y-ny,d2=dx*dx+dy*dy;
-        if(d2>=TANK_R*TANK_R)continue;
+        if(d2>=radius*radius)continue;
         if(d2<1e-6){const l=t.x-rx,r=rx+T-t.x,u=t.y-ry,dn=ry+T-t.y,m=Math.min(l,r,u,dn);
-          if(m===l)t.x=rx-TANK_R;else if(m===r)t.x=rx+T+TANK_R;else if(m===u)t.y=ry-TANK_R;else t.y=ry+T+TANK_R}
-        else{const d=Math.sqrt(d2),p=TANK_R-d;t.x+=dx/d*p;t.y+=dy/d*p}
+          if(m===l)t.x=rx-radius;else if(m===r)t.x=rx+T+radius;else if(m===u)t.y=ry-radius;else t.y=ry+T+radius}
+        else{const d=Math.sqrt(d2),p=radius-d;t.x+=dx/d*p;t.y+=dy/d*p}
       }
     }
   };
@@ -116,15 +125,15 @@ function Engine(io){
   const A=Arena(),grid=A.grid,chp=A.chp,R=Math.round;
   const solidAt=A.solidAt,collideTank=A.collideTank,moveTank=A.moveTank;
   const tanks=[],bullets=[],items=[],traps=[],broken=[],ev=[],crD=[],lastRow=[];
-  const ROOM={mode:1,slots:[],owner:'',ti:1};
-  const G={ph:0,cd:0,tl:MATCH_T,itemT:0,seed:1,mid:0};
+  const ROOM={mode:1,slots:[],owner:'',ti:1,gm:0,bossPick:-1};
+  const G={ph:0,cd:0,tl:MATCH_T,itemT:0,seed:1,mid:0,radius:1500,boss:-1,result:-1,cores:[]};
   const clients=new Map();
   let nextId=1,nextBid=1,stepN=0,tickN=0,acc=0,lastMs=0,rayG=0;
-  let lobbyDirty=true,phDirty=true,startDirty=false,lastS='',lastI='',lastX='';
+  let lobbyDirty=true,phDirty=true,startDirty=false,lastS='',lastI='',lastX='',lastO='';
 
   const md=()=>MODES[ROOM.mode];
-  const cap=()=>md().n;
-  const teamOf=i=>md().teams?ROOM.slots[i].team:i;
+  const cap=()=>ROOM.gm===2?(ROOM.bossPick===-2?7:8):ROOM.gm===1?8:md().n;
+  const teamOf=i=>ROOM.gm===2?(i===G.boss?1:0):ROOM.gm===1?i:md().teams?ROOM.slots[i].team:i;
   const humans=()=>ROOM.slots.filter(s=>!s.bot&&!s.left);
   const slotOf=cid=>{for(let i=0;i<ROOM.slots.length;i++)if(ROOM.slots[i].id===cid)return i;return -1};
   const say=(cid,m)=>io.to(cid,'l|'+m);
@@ -143,9 +152,9 @@ function Engine(io){
     const c=cid?clients.get(cid):null;
     return{slot,name,team,bot,cid,x:0,y:0,a:0,ta:0,v:0,hp:MAXHP,alive:false,respawnT:0,cd:0,inv:0,kills:0,deaths:0,
       fx:{spd:0,shd:0,rate:0,regen:0,lock:0,slow:0,poison:0,smoke:0,spread:0,bounce:0,pierce:0,cloak:0,vamp:0,jam:0,root:0,glitch:0,burn:0,flash:0,teth:0},regenLeft:0,regenT:0,poisonT:0,lockTgt:null,traps:[],ptT:0,kT:0,kx:0,ky:0,kHit:false,kBy:-1,tA:null,burnT:0,burnBy:-1,dpSeen:c?c.inp.dp:0,
-      inp:newInp(),brain:null};
+      inp:newInp(),brain:null,radius:TANK_R,maxHp:MAXHP,stormT:1};
   }
-  const flagsOf=t=>{let f=0;for(let i=0;i<FXK.length;i++)if(t.fx[FXK[i]]>0)f|=1<<i;if(t.inv>0)f|=FL_INV;return f};
+  const flagsOf=t=>{let f=0;for(let i=0;i<FXK.length;i++)if(t.fx[FXK[i]]>0)f|=1<<i;if(t.inv>0)f|=FL_INV;if(t.slot===G.boss&&ROOM.gm===2)f|=FL_BOSS;return f};
   function findSpawn(){
     let fb=null;const mc=A.mainCells;
     for(let k=0;k<60;k++){
@@ -157,9 +166,18 @@ function Engine(io){
     }
     return fb||[WORLD/2,WORLD/2];
   }
+  function objectiveSpawn(t){
+    const mc=A.mainCells.filter(c=>{const x=(c%N+.5)*T,y=((c/N|0)+.5)*T;
+      if(ROOM.gm===1)return Math.hypot(x-WORLD/2,y-WORLD/2)<G.radius-75;
+      if(ROOM.gm===3)return Math.abs(x-(t.team===0?360:2040))<220&&Math.abs(y-1200)<220;
+      if(ROOM.gm===2)return t.slot===G.boss?x>1000&&x<1400&&y>1000&&y<1400:x<700||x>1700;
+      return false});
+    if(!mc.length)return findSpawn();const c=mc[Math.random()*mc.length|0];return[(c%N+.5)*T,((c/N|0)+.5)*T];
+  }
+  function finish(result){if(G.ph===3)return;G.result=result;G.ph=3;phDirty=lobbyDirty=true;bullets.length=0}
   function respawn(t,first){
-    const p=findSpawn();
-    t.x=p[0];t.y=p[1];t.a=rnd(0,TAU);t.ta=t.a;t.v=0;t.hp=MAXHP;t.alive=true;t.cd=.3;t.inv=first?4:1.8;
+    const p=ROOM.gm?objectiveSpawn(t):findSpawn();
+    t.x=p[0];t.y=p[1];t.a=rnd(0,TAU);t.ta=t.a;t.v=0;t.hp=t.maxHp;t.alive=true;t.cd=.3;t.inv=first?4:1.8;
     for(const k of FXK)t.fx[k]=0;t.lockTgt=null;t.tA=null;t.kT=0;t.inp.fire=false;t.inp.aim=t.ta;
     emit('sp',t.x,t.y,0,t.slot);
   }
@@ -168,13 +186,14 @@ function Engine(io){
     for(const k of FXK)t.fx[k]=0;t.traps.length=0;
     if(by&&by!==t&&by.team!==t.team)by.kills++;
     emit('xp',t.x,t.y,0,t.slot);emit('kl',0,0,kind||0,by&&by!==t?by.slot:-1,t.slot);
+    if(ROOM.gm===2&&t.slot===G.boss)finish(0);
   }
   function dmg(t,by,units,kind,x,y,a,bid){
     if(!t.alive)return;
     if(t.inv>0){emit('sd',x,y,a,t.slot,bid);return}
     if(t.fx.shd>0)units=Math.max(1,Math.ceil(units/2));
     t.hp-=units;emit('ht',x,y,a,t.slot,bid);
-    if(kind===0&&by&&by.alive&&by.fx.vamp>0&&by.hp<MAXHP){by.hp++;emit('hl',by.x,by.y,0,by.slot)}
+    if(kind===0&&by&&by.alive&&by.fx.vamp>0&&by.hp<by.maxHp){by.hp++;emit('hl',by.x,by.y,0,by.slot)}
     if(t.hp<=0)killTank(t,by,kind);
   }
 
@@ -190,6 +209,7 @@ function Engine(io){
   }
   function applyPerk(t,type){
     const it=ITEMS[type];
+    if(ROOM.gm===3){const core=G.cores[t.team];if(core&&core.hp>0){if(type===1)core.shield=3;if(type===3)core.hp=Math.min(CORE_HP,core.hp+2)}}
     if(type===4){t.fx.lock=it.d;t.lockTgt=null;return}
     if(type===13){emp(t);return}
     if(type>=9){t.fx[it.k]=it.d;return}
@@ -294,19 +314,24 @@ function Engine(io){
       if(b.pz>0)b.pz-=sd;else for(let q=0;q<PORT.length;q++){const tr=PORT[q];if(Math.hypot(b.x-tr.x,b.y-tr.y)>26)continue;
         const p=trapById(tr.pair);if(!p)continue;b.x=p.x+b.dx*30;b.y=p.y+b.dy*30;b.pz=90;emit('pb',b.x,b.y,Math.atan2(b.dy,b.dx),-1,b.id);break}   /* wormhole */
       if(traps.length&&trapShot(b))return;
+      if(ROOM.gm===3)for(const core of G.cores){
+        if(core.team===b.owner.team||core.hp<=0||Math.hypot(b.x-core.x,b.y-core.y)>48)continue;
+        b.dead=true;if(core.shield>0){core.shield--;emit('sd',b.x,b.y,0,-1,b.id)}
+        else{core.hp--;emit('ht',b.x,b.y,0,-1,b.id);if(core.hp<=0){emit('xp',core.x,core.y,0,-1);finish(b.owner.team)}}return;
+      }
       for(const t of tanks){
         if(!t.alive||t===b.owner||t.team===b.owner.team)continue;
         const rx=b.x-t.x,ry=b.y-t.y,c=Math.cos(t.a),s=Math.sin(t.a),lx=rx*c+ry*s,ly=-rx*s+ry*c;
-        if(Math.abs(lx)<33&&Math.abs(ly)<26){
+        if(Math.abs(lx)<33*(t.radius/TANK_R)&&Math.abs(ly)<26*(t.radius/TANK_R)){
           if(b.pc){if(b.hit.indexOf(t.slot)<0){b.hit.push(t.slot);dmg(t,b.owner,BDMG,0,b.x,b.y,Math.atan2(-b.dy,-b.dx),-1)}continue}   /* railgun pierces tanks */
           b.dead=true;dmg(t,b.owner,b.dm||BDMG,0,b.x,b.y,Math.atan2(-b.dy,-b.dx),b.id);return}
       }
     }
   }
   function fire(t){
-    const n=t.fx.spread>0?3:1,pc=t.fx.pierce>0;
+    const boss=ROOM.gm===2&&t.slot===G.boss,n=boss?2:t.fx.spread>0?3:1,pc=t.fx.pierce>0;
     for(let j=0;j<n;j++){
-      const an=t.ta+(n===3?(j-1)*.18:0),c=Math.cos(an),s=Math.sin(an);
+      const an=t.ta+(boss?(j===0?-.09:.09):n===3?(j-1)*.18:0),c=Math.cos(an),s=Math.sin(an);
       const b={id:nextBid,x:t.x+c*14,y:t.y+s*14,dx:c,dy:s,owner:t,life:1.1,dead:false,bn:t.fx.bounce>0?2:0,pc,lc:-1,hit:pc?[]:null,pz:0};
       nextBid=nextBid%9999+1;
       emit('sp2',t.x+c*48,t.y+s*48,an,t.slot,b.id);   // shot event first: the client spawns its bullet from it
@@ -315,7 +340,7 @@ function Engine(io){
     t.cd=RELOAD*(t.fx.rate>0?.5:1)*(n===3?1.5:1);
   }
   function stepTank(t,dt,live){
-    if(!t.alive){if(live){t.respawnT-=dt;if(t.respawnT<=0)respawn(t)}return}
+    if(!t.alive){if(live&&!(ROOM.gm===2&&t.slot===G.boss)){t.respawnT-=dt;if(t.respawnT<=0)respawn(t)}return}
     for(const k of FXK)if(t.fx[k]>0)t.fx[k]=Math.max(0,t.fx[k]-dt);
     t.inv=Math.max(0,t.inv-dt);t.cd-=dt;
     const i=t.inp;
@@ -326,9 +351,9 @@ function Engine(io){
       if(!t.kHit&&Math.hypot(ex,ey)>8&&Math.hypot(t.x-px,t.y-py)<Math.hypot(ex,ey)*.5){t.kHit=true;t.kT=0;emit('mb',t.x,t.y);dmg(t,tanks[t.kBy],2,1,t.x,t.y,0);if(!t.alive)return}}
     if(t.fx.teth>0&&t.tA){if(Math.hypot(t.x-t.tA.x,t.y-t.tA.y)>170){emit('ty',t.x,t.y,0,t.slot);t.x=t.tA.x;t.y=t.tA.y;t.v=0;collideTank(t);t.fx.teth=0;t.tA=null;t.fx.root=.5;emit('ty',t.x,t.y,1,t.slot)}}else t.tA=null;
     if(t.fx.burn>0){t.burnT-=dt;if(t.burnT<=0){t.burnT=1;dmg(t,tanks[t.burnBy],1,1,t.x,t.y,0);if(!t.alive)return}}
-    moveTank(t,dt,fxMul(t));
+    moveTank(t,dt,fxMul(t)*(ROOM.gm===2&&t.slot===G.boss?.65:1));
     if(live&&i.fire&&t.cd<=0&&!(t.fx.jam>0))fire(t);
-    if(t.fx.regen>0){t.regenT-=dt;if(t.regenT<=0){t.regenT=7.5;if(t.regenLeft>0&&t.hp<MAXHP){t.hp++;t.regenLeft--;emit('hl',t.x,t.y,0,t.slot)}}}
+    if(t.fx.regen>0){t.regenT-=dt;if(t.regenT<=0){t.regenT=7.5;if(t.regenLeft>0&&t.hp<t.maxHp){t.hp++;t.regenLeft--;emit('hl',t.x,t.y,0,t.slot)}}}
     if(t.fx.poison>0){t.poisonT-=dt;if(t.poisonT<=0){t.poisonT=2;if(t.hp>1){t.hp--;emit('ht',t.x,t.y,0,t.slot)}}}
     if(i.dp!==t.dpSeen){t.dpSeen=i.dp;if(live&&t.traps.length)deployTrap(t)}
   }
@@ -347,7 +372,9 @@ function Engine(io){
       if(best&&best!==B.target)B.react=rnd(.25,.6);B.target=best;
     }
     if(t.traps.length&&B.dpT<=0&&Math.random()<.03){i.dp++;B.dpT=rnd(3,7)}
-    const tg=B.target&&B.target.alive?B.target:null;let want=t.a,mag=.85;
+    let tg=B.target&&B.target.alive?B.target:null;let want=t.a,mag=.85;
+    if(ROOM.gm===3&&!tg)tg=G.cores[1-t.team];
+    if(ROOM.gm===1&&Math.hypot(t.x-1200,t.y-1200)>G.radius-100){B.wp={x:1200,y:1200};B.wpT=2;tg=null}
     if(tg){
       const dx=tg.x-t.x,dy=tg.y-t.y,d=Math.hypot(dx,dy),aim=aimAt(t,tg)+B.err;i.aim=aim;
       if(Math.abs(angDiff(t.ta,aim))<.09&&d<850&&B.react<=0&&los(t,tg))i.fire=true;
@@ -371,17 +398,22 @@ function Engine(io){
 
   /* ---- match flow ---- */
   function startMatch(){
-    ROOM.slots=ROOM.slots.filter(s=>!s.left);
+    ROOM.slots=ROOM.slots.filter(s=>!s.left&&!s.raidAI);
+    G.boss=-1;G.result=-1;G.radius=1500;G.cores=[];
+    if(ROOM.gm===2){if(ROOM.bossPick===-2){G.boss=ROOM.slots.length;ROOM.slots.push({id:'',bot:true,raidAI:true,name:'COLOSSUS',team:1,rm:0,left:false})}
+      else{const candidates=ROOM.slots.map((s,i)=>s.bot?-1:i).filter(i=>i>=0);G.boss=ROOM.bossPick>=0&&ROOM.slots[ROOM.bossPick]?ROOM.bossPick:candidates[Math.random()*candidates.length|0]||0}}
+    if(ROOM.gm===3)G.cores=[{team:0,x:360,y:1200,hp:CORE_HP,shield:0,a:0,v:0},{team:1,x:2040,y:1200,hp:CORE_HP,shield:0,a:0,v:0}];
     const seed=(Math.random()*1e9)|0;
     ev.length=0;crD.length=0;
-    A.genMap(seed);G.seed=seed;G.mid++;tanks.length=0;bullets.length=0;items.length=0;traps.length=0;broken.length=0;
+    A.genMap(seed,ROOM.gm);G.seed=seed;G.mid++;tanks.length=0;bullets.length=0;items.length=0;traps.length=0;broken.length=0;
     ROOM.slots.forEach((s,i)=>{s.rm=0;const t=makeTank(i,s.name,teamOf(i),!!s.bot,s.id);if(s.bot)t.brain=newBrain();tanks.push(t)});
-    tanks.forEach(t=>respawn(t,true));
+    if(G.boss>=0){const b=tanks[G.boss];b.maxHp=BOSS_HP;b.radius=TANK_R*2}
+    tanks.forEach(t=>respawn(t,true));lastO='';
     G.ph=1;G.cd=3.5;G.tl=TIMES[ROOM.ti]||MATCH_T;G.itemT=1;for(let i=0;i<8;i++)spawnItem();
     startDirty=phDirty=lobbyDirty=true;
   }
   function toLobby(){
-    ROOM.slots=ROOM.slots.filter(s=>!s.left);ROOM.slots.forEach(s=>{s.rm=0});
+    ROOM.slots=ROOM.slots.filter(s=>!s.left&&!s.raidAI);ROOM.slots.forEach(s=>{s.rm=0});
     G.ph=0;tanks.length=0;bullets.length=0;items.length=0;traps.length=0;broken.length=0;ev.length=0;crD.length=0;
     phDirty=lobbyDirty=true;
   }
@@ -390,19 +422,22 @@ function Engine(io){
     if(G.ph===0||G.ph===3)return;
     const live=G.ph===2;
     if(G.ph===1){G.cd-=dt;if(G.cd<=0){G.ph=2;phDirty=true}}
-    else{G.tl-=dt;if(G.tl<=0){G.tl=0;G.ph=3;phDirty=lobbyDirty=true;bullets.length=0;return}G.itemT-=dt;if(G.itemT<=0){spawnItem();G.itemT=5}}
+    else{G.tl-=dt;if(G.tl<=0){G.tl=0;finish(ROOM.gm===2?1:ROOM.gm===3?(G.cores[0].hp===G.cores[1].hp?-1:G.cores[0].hp>G.cores[1].hp?0:1):-1);return}G.itemT-=dt;if(G.itemT<=0){spawnItem();G.itemT=5}}
+    if(live&&ROOM.gm===1)G.radius=stormRadius((TIMES[ROOM.ti]||MATCH_T)-G.tl);
     for(const t of tanks){
       if(!t.bot&&t.cid){const c=clients.get(t.cid);if(c){const s=c.inp,i=t.inp;i.thrust=s.thrust;i.turn=s.turn;i.vec=s.vec;i.vx=s.vx;i.vy=s.vy;i.mag=s.mag;i.aim=s.aim;i.fire=s.fire;i.dp=s.dp}}
       if(live&&t.bot&&t.alive)ai(t,dt);
       stepTank(t,dt,live);
+      if(live&&ROOM.gm===1&&t.alive){if(Math.hypot(t.x-1200,t.y-1200)>G.radius){t.stormT-=dt;if(t.stormT<=0){t.stormT=1;t.inv=0;dmg(t,null,2,2,t.x,t.y,0)}}else t.stormT=1}
+      if(G.ph===3)return;
     }
     for(let a=0;a<tanks.length;a++)for(let b=a+1;b<tanks.length;b++){
       const p=tanks[a],q=tanks[b];if(!p.alive||!q.alive)continue;
-      const dx=q.x-p.x,dy=q.y-p.y,d=Math.hypot(dx,dy),m=TANK_R*1.8;
+      const dx=q.x-p.x,dy=q.y-p.y,d=Math.hypot(dx,dy),m=(p.radius+q.radius)*.9;
       if(d<m&&d>.001){const k=(m-d)/2/d;p.x-=dx*k;p.y-=dy*k;q.x+=dx*k;q.y+=dy*k;collideTank(p);collideTank(q)}
     }
     PORT.length=0;for(const tr of traps)if((tr.type===17||tr.type===26)&&tr.pair&&tr.arm<=0){const p=trapById(tr.pair);if(p&&p.arm<=0)PORT.push(tr)}
-    for(let i=bullets.length-1;i>=0;i--){const b=bullets[i];b.life-=dt;moveBullet(b,BSPD*dt);if(b.dead||b.life<=0){bullets[i]=bullets[bullets.length-1];bullets.pop()}}
+    for(let i=bullets.length-1;i>=0;i--){const b=bullets[i];b.life-=dt;moveBullet(b,BSPD*dt);if(G.ph===3)return;if(b.dead||b.life<=0){bullets[i]=bullets[bullets.length-1];bullets.pop()}}
     if(live){
       for(let i=items.length-1;i>=0;i--){const it=items[i];
         for(const t of tanks){if(!t.alive||Math.hypot(t.x-it.x,t.y-it.y)>40)continue;
@@ -435,7 +470,7 @@ function Engine(io){
     ROOM.slots.splice(i,1);lobbyDirty=true;
   }
   function setMode(cid,m){
-    if(G.ph!==0||!(m>=0&&m<MODES.length)||m===ROOM.mode)return;
+    if(G.ph!==0||(ROOM.gm===3&&m===3)||!(m>=0&&m<MODES.length)||m===ROOM.mode)return;
     const n=MODES[m].n;
     if(humans().length>n){say(cid,'Too many players for '+MODES[m].k+' (max '+n+')');return}
     while(ROOM.slots.length>n){let bi=-1;for(let i=ROOM.slots.length-1;i>=0;i--)if(ROOM.slots[i].bot){bi=i;break}if(bi<0)break;ROOM.slots.splice(bi,1)}
@@ -450,6 +485,8 @@ function Engine(io){
     s.team=to;lobbyDirty=true;
   }
   function canStart(){
+    if(ROOM.gm===2)return ROOM.bossPick===-2?'':ROOM.slots.length<2?'Add another tank to fight the Boss':'';
+    if(ROOM.gm===1)return ROOM.slots.length<2?'Add another tank for Neon Storm':'';
     if(md().teams)return teamCount(0)<1||teamCount(1)<1?'Each team needs at least one tank (add a bot)':'';
     return ROOM.slots.length<2?'Free-for-all needs 2 to 8 tanks (add a bot)':'';
   }
@@ -471,15 +508,17 @@ function Engine(io){
     const rq=[],rr=[];
     ROOM.slots.forEach((s,i)=>{if(s.bot||s.left)return;if(s.rm===1)rq.push(i);else if(s.rm===2)rr.push(i)});
     return 'L|'+ROOM.mode+'|'+ROOM.owner+'|'+rq.join('.')+'|'+rr.join('.')+'|'+
-      ROOM.slots.map(s=>s.name+','+(s.team|0)+','+(s.bot?1:0)+','+(s.id||'')+','+(s.left?1:0)).join(';')+'|'+ROOM.ti;
+      ROOM.slots.map(s=>s.name+','+(s.team|0)+','+(s.bot?1:0)+','+(s.id||'')+','+(s.left?1:0)).join(';')+'|'+ROOM.ti+'|'+ROOM.gm+'|'+ROOM.bossPick;
   }
   function flush(){
     const out=[];
     if(lobbyDirty){lobbyDirty=false;out.push(lobbyStr())}
-    if(startDirty){startDirty=false;out.push('M|'+G.mid+'|'+G.seed+'|'+ROOM.mode,'C|'+A.crateStr());crD.length=0;lastS=lastI=lastX='';lastRow.length=0}
+    if(startDirty){startDirty=false;out.push('M|'+G.mid+'|'+G.seed+'|'+ROOM.mode+'|'+ROOM.gm+'|'+G.boss,'C|'+A.crateStr());crD.length=0;lastS=lastI=lastX='';lastRow.length=0}
     const inM=G.ph===1||G.ph===2;
     if(phDirty||(inM&&tickN%20===0)){phDirty=false;out.push('P|'+G.ph+'|'+R(G.tl*10)+'|'+R(Math.max(0,G.cd)*10))}
     if(G.ph>0){
+      const o='O|'+G.radius+'|'+G.boss+'|'+G.result+'|'+G.cores.map(c=>c.hp+','+c.shield).join(';');
+      if(o!==lastO||tickN%20===0){lastO=o;out.push(o)}
       if(crD.length){const seen={};let s='';
         for(let q=0;q<crD.length;q++){const k=crD[q];if(seen[k])continue;seen[k]=1;const ci=A.crateOf[k];if(ci<0)continue;s+=(s?';':'')+ci+','+(grid[k]===2?chp[k]:0)}
         crD.length=0;if(s)out.push('c|'+s)}
@@ -504,7 +543,7 @@ function Engine(io){
 
   /* ---- public API ---- */
   function reset(){
-    ROOM.mode=1;ROOM.ti=1;ROOM.slots=[];ROOM.owner='';G.ph=0;G.tl=MATCH_T;G.cd=0;
+    ROOM.mode=1;ROOM.ti=1;ROOM.gm=0;ROOM.bossPick=-1;ROOM.slots=[];ROOM.owner='';G.cores=[];G.boss=-1;G.result=-1;G.ph=0;G.tl=MATCH_T;G.cd=0;
     tanks.length=0;bullets.length=0;items.length=0;traps.length=0;broken.length=0;ev.length=0;crD.length=0;lastRow.length=0;
     acc=0;lastMs=0;lobbyDirty=phDirty=true;startDirty=false;lastS=lastI=lastX='';
   }
@@ -550,14 +589,16 @@ function Engine(io){
     else if(k==='s'){if(own&&G.ph===0){const why=canStart();if(why)say(cid,why);else startMatch()}}
     else if(k==='v')vote(cid,n);
     else if(k==='q')emote(cid,c,n);
+    else if(k==='g'&&own&&G.ph===0&&n>=0&&n<4){ROOM.gm=n;if((n===0||n===3)&&ROOM.slots.length>MODES[ROOM.mode].n)ROOM.mode=2;if(n===3&&ROOM.mode===3)ROOM.mode=ROOM.slots.length>4?2:1;if(n===3)ROOM.slots.forEach((s,i)=>{s.team=i%2});lobbyDirty=true}
+    else if(k==='h'&&own&&G.ph===0&&ROOM.gm===2&&n>=-2&&n<ROOM.slots.length){if(n===-2&&ROOM.slots.length>7){say(cid,'AI Boss needs one open slot');return}ROOM.bossPick=n;lobbyDirty=true}
     else if(k==='d'){if(own&&G.ph===0&&n>=0&&n<TIMES.length&&n!==ROOM.ti){ROOM.ti=n;lobbyDirty=true}}
   }
   /* q|n quick comms: relayed only to the sender's own team (never in free for all) */
   function emote(cid,c,n){
-    if(!(G.ph===1||G.ph===2)||!md().teams||n<0||n>5)return;
+    if(!(G.ph===1||G.ph===2)||ROOM.gm===1||(ROOM.gm!==2&&!md().teams)||n<0||n>5)return;
     if(c.qT&&tickN-c.qT<16)return;c.qT=tickN||1;
-    const i=slotOf(cid);if(i<0)return;const tm=ROOM.slots[i].team,m='q|'+i+'|'+n;
-    clients.forEach((v,id)=>{const j=slotOf(id);if(j>=0&&ROOM.slots[j].team===tm)io.to(id,m)});
+    const i=slotOf(cid);if(i<0)return;const tm=teamOf(i),m='q|'+i+'|'+n;
+    clients.forEach((v,id)=>{const j=slotOf(id);if(j>=0&&teamOf(j)===tm)io.to(id,m)});
   }
   function tick(now){
     if(!lastMs)lastMs=now;let dt=(now-lastMs)/1000;lastMs=now;if(!(dt>0))dt=0;if(dt>.25)dt=.25;
